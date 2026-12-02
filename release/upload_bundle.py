@@ -1,34 +1,41 @@
 """Upload the verified files to the bucket with create-only writes.
 
-Usage: python3 -I upload_bundle.py FILES_DIR SHA256SUMS ENDPOINT_URL BUCKET
+Usage: python3 -I upload_bundle.py FILES_DIR SHA256SUMS ENDPOINT_URL BUCKET [--published SHA256SUMS ...]
 
 Uses the AWS CLI's S3 API (R2 is S3-compatible); credentials come from the
 AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables.
 
   1. FILES_DIR must hold exactly the files SHA256SUMS lists, with those digests.
-  2. It lists every key under ai/levelify/ in the bucket. A key SHA256SUMS does
-     not list stops the run. A listed key that already exists is downloaded and
-     compared: different bytes stop the run, equal bytes are left alone. All of
-     this happens before the first write, so a stop writes nothing.
-  3. It uploads only the missing files, each with If-None-Match: * (R2 refuses
-     the write with 412 if the key exists by then) and Content-MD5 (R2 refuses
-     bytes that arrive changed). Version directories go first, maven-metadata.xml
-     and its sidecars last. A refused write stops the run.
-  4. It lists the bucket again: the keys under ai/levelify/ must be exactly the
-     listed paths.
+     Any --published list must exist, parse, and be disjoint from SHA256SUMS.
+  2. It lists every key under ai/levelify/ in the bucket. A key not in
+     SHA256SUMS or a --published list stops the run. Every key in a --published
+     list must already be in the bucket with its listed SHA-256 and is left
+     alone. A SHA256SUMS key that already exists is downloaded and compared:
+     different bytes stop the run, equal bytes are left alone. All of this
+     happens before the first write, so a stop writes nothing.
+  3. It uploads only the missing SHA256SUMS files, each with If-None-Match: *
+     (R2 refuses the write with 412 if the key exists by then) and Content-MD5
+     (R2 refuses bytes that arrive changed). Version directories go first,
+     maven-metadata.xml and its sidecars last. A refused write stops the run.
+  4. It lists the bucket again: the keys under ai/levelify/ must equal
+     SHA256SUMS plus every --published list.
 So a rerun after a partial run uploads only what is missing, and no run ever
-replaces an object.
+replaces or deletes an object.
 """
 
+import argparse
 import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 
 PREFIX = "ai/levelify/"
+PATH_RE = re.compile(r"^ai/levelify/[A-Za-z0-9._/-]+$")
+LINE_RE = re.compile(r"^([0-9a-f]{64})  (\S+)$")
 CONTENT_TYPES = {
     ".aar": "application/octet-stream",
     ".jar": "application/java-archive",
@@ -43,12 +50,57 @@ def fail(message):
     sys.exit(1)
 
 
+class StrictParser(argparse.ArgumentParser):
+    def error(self, message):
+        fail(message)
+
+
+def parse_args(argv):
+    parser = StrictParser(prog="upload_bundle.py", add_help=False)
+    parser.add_argument("files_dir")
+    parser.add_argument("sums_path")
+    parser.add_argument("endpoint")
+    parser.add_argument("bucket")
+    parser.add_argument("--published", action="append", default=[], metavar="SHA256SUMS")
+    return parser.parse_args(argv[1:])
+
+
+def safe_path(path):
+    parts = path.split("/")
+    return (
+        PATH_RE.match(path) is not None
+        and not path.startswith("/")
+        and all(part not in ("", ".", "..") for part in parts)
+    )
+
+
 def read_sums(sums_path):
+    try:
+        with open(sums_path, "rb") as handle:
+            raw = handle.read()
+    except OSError as error:
+        fail(f"cannot read {sums_path}: {error}")
+    if not raw:
+        fail(f"{sums_path} lists no paths")
+    if not raw.endswith(b"\n"):
+        fail(f"{sums_path} must end with a line break")
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError as error:
+        fail(f"{sums_path} is not ASCII: {error}")
     expected = {}
-    with open(sums_path, "r", encoding="ascii") as handle:
-        for line in handle.read().splitlines():
-            digest, path = line.split("  ", 1)
-            expected[path] = digest
+    for number, line in enumerate(text.split("\n")[:-1], start=1):
+        match = LINE_RE.match(line)
+        if match is None:
+            fail(f"{sums_path} line {number} is not '<sha256>  <path>'")
+        digest, path = match.groups()
+        if not safe_path(path):
+            fail(f"{sums_path} line {number} has a path outside ai/levelify/: {path}")
+        if path in expected:
+            fail(f"{sums_path} lists {path} twice")
+        expected[path] = digest
+    if not expected:
+        fail(f"{sums_path} lists no paths")
     return expected
 
 
@@ -74,13 +126,25 @@ def aws(endpoint, *args):
 
 
 def list_keys(endpoint, bucket):
-    result = aws(endpoint, "list-objects-v2", "--bucket", bucket, "--prefix", PREFIX, "--output", "json")
-    if result.returncode != 0:
-        fail(f"cannot list the bucket: {result.stderr.strip()}")
-    if not result.stdout.strip():
-        return set()
-    data = json.loads(result.stdout)
-    return {item["Key"] for item in data.get("Contents", []) or []}
+    keys = set()
+    token = None
+    while True:
+        args = ["list-objects-v2", "--bucket", bucket, "--prefix", PREFIX, "--output", "json"]
+        if token is not None:
+            args += ["--continuation-token", token]
+        result = aws(endpoint, *args)
+        if result.returncode != 0:
+            fail(f"cannot list the bucket: {result.stderr.strip()}")
+        if not result.stdout.strip():
+            break
+        data = json.loads(result.stdout)
+        keys.update(item["Key"] for item in data.get("Contents", []) or [])
+        if not data.get("IsTruncated"):
+            break
+        token = data.get("NextContinuationToken")
+        if not token:
+            fail("bucket listing was truncated without a continuation token")
+    return keys
 
 
 def upload_order(paths):
@@ -101,10 +165,21 @@ def content_type(path):
 
 
 def main(argv):
-    if len(argv) != 5:
-        fail("usage: upload_bundle.py FILES_DIR SHA256SUMS ENDPOINT_URL BUCKET")
-    files_dir, sums_path, endpoint, bucket = argv[1:]
+    args = parse_args(argv)
+    files_dir, sums_path, endpoint, bucket = args.files_dir, args.sums_path, args.endpoint, args.bucket
     expected = read_sums(sums_path)
+
+    published = {}
+    for published_path in args.published:
+        entries = read_sums(published_path)
+        for path, digest in entries.items():
+            if path in published:
+                fail(f"{path} appears in more than one published list; nothing was written")
+            published[path] = digest
+
+    overlap = sorted(set(expected) & set(published))
+    if overlap:
+        fail(f"path(s) appear in both the release list and a published list; nothing was written: {overlap}")
 
     found = local_files(files_dir)
     if found != set(expected):
@@ -116,12 +191,21 @@ def main(argv):
         if sha256_file(os.path.join(files_dir, path)) != digest:
             fail(f"{path} no longer matches SHA256SUMS")
 
+    allowed = set(expected) | set(published)
     existing = list_keys(endpoint, bucket)
-    unexpected = sorted(existing - set(expected))
+    unexpected = sorted(existing - allowed)
     if unexpected:
         fail(f"the bucket holds keys this release does not list; nothing was written: {unexpected}")
 
+    missing_published = sorted(set(published) - existing)
+    if missing_published:
+        fail(
+            "the bucket is missing earlier published key(s); "
+            f"refusing to proceed, and nothing was written: {missing_published}"
+        )
+
     present = []
+    published_ok = []
     with tempfile.TemporaryDirectory() as scratch:
         for path in sorted(existing):
             copy = os.path.join(scratch, "existing")
@@ -130,15 +214,25 @@ def main(argv):
                 fail(f"cannot read the existing {path}: {result.stderr.strip()}")
             actual = sha256_file(copy)
             os.remove(copy)
-            if actual != expected[path]:
+            want = published[path] if path in published else expected[path]
+            if actual != want:
                 fail(
-                    f"{path} is already published with SHA-256 {actual}, not {expected[path]}; "
+                    f"{path} is already published with SHA-256 {actual}, not {want}; "
                     "refusing to overwrite it, and nothing was written"
                 )
-            present.append(path)
+            if path in published:
+                published_ok.append(path)
+            else:
+                present.append(path)
 
     to_upload = upload_order(set(expected) - set(present))
-    print(f"already published with the same bytes: {len(present)}; to upload: {len(to_upload)}")
+    if args.published:
+        print(
+            f"already published with the same bytes: {len(present)}; "
+            f"earlier published left alone: {len(published_ok)}; to upload: {len(to_upload)}"
+        )
+    else:
+        print(f"already published with the same bytes: {len(present)}; to upload: {len(to_upload)}")
 
     uploaded = []
     for path in to_upload:
@@ -161,16 +255,26 @@ def main(argv):
         print(f"uploaded {path}")
 
     after = list_keys(endpoint, bucket)
-    if after != set(expected):
+    if after != allowed:
         fail(
-            "after the upload the bucket's keys differ from SHA256SUMS: "
-            f"extra {sorted(after - set(expected))}, missing {sorted(set(expected) - after)}"
+            "after the upload the bucket's keys differ from the expected lists: "
+            f"extra {sorted(after - allowed)}, missing {sorted(allowed - after)}"
         )
 
+    if args.published:
+        summary_line = (
+            f"{len(uploaded)} uploaded, {len(present)} already present with the same bytes, "
+            f"{len(published_ok)} earlier published left alone, 0 replaced."
+        )
+    else:
+        summary_line = (
+            f"{len(uploaded)} uploaded, {len(present)} already present with the same bytes, "
+            "0 replaced."
+        )
     lines = [
         "## Upload to the bucket",
         "",
-        f"{len(uploaded)} uploaded, {len(present)} already present with the same bytes, 0 replaced.",
+        summary_line,
         "",
         "| Path | SHA-256 | Result |",
         "| --- | --- | --- |",

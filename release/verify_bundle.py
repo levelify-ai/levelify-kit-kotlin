@@ -4,9 +4,9 @@ Usage: python3 -I verify_bundle.py ARCHIVE EXPECTED_SHA256 SHA256SUMS OUT_DIR
 
 Passes only when all of these hold, and writes nothing to OUT_DIR otherwise:
   - the archive's SHA-256 equals EXPECTED_SHA256;
-  - SHA256SUMS lists 40 distinct relative paths under ai/levelify/, one
-    "<sha256>  <path>" line each;
-  - the archive holds exactly those 40 paths as regular files, once each, and
+  - SHA256SUMS lists one or more distinct relative paths under ai/levelify/,
+    one "<sha256>  <path>" line each;
+  - the archive holds exactly those paths as regular files, once each, and
     nothing else apart from the directories above them (no links, devices or
     other entries, no absolute or ".." paths);
   - every file's SHA-256 equals its line in SHA256SUMS;
@@ -22,7 +22,6 @@ import re
 import sys
 import tarfile
 
-EXPECTED_FILES = 40
 PATH_RE = re.compile(r"^ai/levelify/[A-Za-z0-9._/-]+$")
 LINE_RE = re.compile(r"^([0-9a-f]{64})  (\S+)$")
 SIDECARS = {".md5": "md5", ".sha1": "sha1", ".sha256": "sha256", ".sha512": "sha512"}
@@ -45,6 +44,8 @@ def safe_path(path):
 def read_sums(sums_path):
     with open(sums_path, "rb") as handle:
         raw = handle.read()
+    if not raw:
+        fail("SHA256SUMS lists no paths")
     if not raw.endswith(b"\n"):
         fail("SHA256SUMS must end with a line break")
     expected = {}
@@ -58,8 +59,8 @@ def read_sums(sums_path):
         if path in expected:
             fail(f"SHA256SUMS lists {path} twice")
         expected[path] = digest
-    if len(expected) != EXPECTED_FILES:
-        fail(f"SHA256SUMS lists {len(expected)} paths, not {EXPECTED_FILES}")
+    if not expected:
+        fail("SHA256SUMS lists no paths")
     return expected
 
 
