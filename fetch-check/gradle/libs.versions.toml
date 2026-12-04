@@ -1,7 +1,7 @@
 [versions]
 agp = "8.13.2"
 kotlin = "2.3.21"
-levelifyKit = "0.0.2"
+levelifyKit = "0.0.3"
 
 [libraries]
 levelify-kit = { group = "ai.levelify", name = "levelify-kit", version.ref = "levelifyKit" }
