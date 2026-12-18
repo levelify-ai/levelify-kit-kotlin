@@ -1,0 +1,128 @@
+name: publish-0.0.1
+
+# Publishes the reviewed Android kit 0.0.1 files to https://maven.levelify.ai, then checks them.
+#
+#   publish        takes the reviewed archive from the draft release "reviewed-bundle-0.0.1", checks its
+#                  SHA-256, its exact 40 paths and every file's SHA-256 against release/0.0.1/SHA256SUMS,
+#                  and uploads those bytes with create-only writes. It builds nothing.
+#   verify-served  reads all 40 files back from https://maven.levelify.ai and compares them.
+#   fetch-check    a clean Android app resolves ai.levelify:levelify-kit:0.0.1 from an empty Gradle cache
+#                  and records the versions and checksums it fetched.
+#
+# Start it by hand: gh workflow run publish-0.0.1.yml -f archive_sha256=<the pinned digest below>.
+# A rerun is safe: files already published with the same bytes are left alone, a file published with
+# other bytes stops the run before any write, and no published file is ever replaced.
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_sha256:
+        description: SHA-256 of the reviewed archive (must equal the pinned digest)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: publish-0.0.1
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  KIT_VERSION: "0.0.1"
+  ARCHIVE_SHA256: cb3bec44972132fd3c0d4b8cad80af0984e5c6d2ec05aaff5ccdba6f75e40d3e
+  ARCHIVE_NAME: levelify-kit-android-0.0.1-notice-candidate-r1.tar.gz
+  BUNDLE_RELEASE: reviewed-bundle-0.0.1
+  SUMS: release/0.0.1/SHA256SUMS
+  MAVEN_URL: https://maven.levelify.ai
+  R2_BUCKET: levelify-maven
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # only to read the draft release; nothing is written to the repository
+    steps:
+      - name: Check the typed digest
+        env:
+          TYPED_SHA256: ${{ inputs.archive_sha256 }}
+        run: |
+          if [ "$TYPED_SHA256" != "$ARCHIVE_SHA256" ]; then
+            echo "::error::archive_sha256 must be the pinned digest $ARCHIVE_SHA256"
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Take the reviewed archive from the draft release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I release/fetch_archive.py "$GITHUB_REPOSITORY" "$BUNDLE_RELEASE" "$ARCHIVE_NAME" "$RUNNER_TEMP/$ARCHIVE_NAME"
+
+      - name: Check the archive, its 40 paths and every SHA-256
+        run: python3 -I release/verify_bundle.py "$RUNNER_TEMP/$ARCHIVE_NAME" "$ARCHIVE_SHA256" "$SUMS" "$RUNNER_TEMP/files"
+
+      - name: Upload with create-only writes
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          aws --version
+          python3 -I release/upload_bundle.py "$RUNNER_TEMP/files" "$SUMS" "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" "$R2_BUCKET"
+
+  verify-served:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Read all 40 files back from the public host
+        run: python3 -I release/verify_served.py "$MAVEN_URL" "$SUMS"
+
+  fetch-check:
+    needs: verify-served
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      GRADLE_VERSION: "8.14.1"
+      GRADLE_SHA256: 845952a9d6afa783db70bb3b0effaae45ae5542ca2bb7929619e8af49cb634cf
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Gradle (checked against its published SHA-256)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gradle.zip" "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+          echo "${GRADLE_SHA256}  $RUNNER_TEMP/gradle.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP/gradle-dist"
+
+      - name: Resolve the kit from an empty Gradle cache
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          gradle_home="$RUNNER_TEMP/gradle-user-home"
+          if [ -e "$gradle_home" ]; then echo "::error::the Gradle cache is not empty"; exit 1; fi
+          gradle_bin="$RUNNER_TEMP/gradle-dist/gradle-${GRADLE_VERSION}/bin/gradle"
+          run_gradle() {
+            "$gradle_bin" -p fetch-check --no-daemon --console=plain --no-build-cache --gradle-user-home "$gradle_home" "$@"
+          }
+          run_gradle :app:dependencies --configuration releaseRuntimeClasspath | tee "$RUNNER_TEMP/dependencies.txt"
+          run_gradle :app:compileReleaseKotlin
+          python3 -I release/check_fetch.py "$gradle_home" "$SUMS" "$RUNNER_TEMP/dependencies.txt" "$KIT_VERSION"
